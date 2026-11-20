@@ -1,0 +1,43 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+models
+checkpoints
+data
+outputs
+*.safetensors
+*.pt
+*.pth
+.git/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environment and credentials
+.env
+.env.*
+
+# Model weights, datasets, and generated artifacts
+models/
+checkpoints/
+data/
+outputs/
+experiments/**/*
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.onnx
+wandb/
+mlruns/
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
