@@ -1,7 +1,5 @@
 
 #!/usr/bin/env python3
-"""Run a deterministic Gemma 3 270M text-generation baseline."""
-
 from __future__ import annotations
 
 import argparse
@@ -105,7 +103,6 @@ def main() -> int:
         )
         return 1
 
-    # Select inference device.
     try:
         gpu_available = torch.cuda.is_available()
 
@@ -147,7 +144,6 @@ def main() -> int:
     )
 
     try:
-        # Load tokenizer.
         load_start = time.perf_counter()
         tokenizer = AutoTokenizer.from_pretrained(
             args.model_id,
@@ -155,7 +151,6 @@ def main() -> int:
         )
         tokenizer_load_seconds = time.perf_counter() - load_start
 
-        # Load model.
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         load_start = time.perf_counter()
@@ -176,12 +171,10 @@ def main() -> int:
             torch.cuda.synchronize(device)
         model_load_seconds = time.perf_counter() - load_start
 
-        # Reset GPU memory statistics after loading.
         if device.type == "cuda":
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
 
-        # Prepare Gemma Instruct chat prompt.
         messages = [
             {
                 "role": "user",
@@ -207,7 +200,6 @@ def main() -> int:
             encoded["input_ids"].shape[-1],
         )
 
-        # Run warm-ups without including them in benchmark measurements.
         with torch.inference_mode():
             for _ in range(args.warmup_runs):
                 model.generate(
@@ -234,10 +226,8 @@ def main() -> int:
                 )
                 benchmark_outputs.append(generated)
 
-        # Use the final measured output for the existing diagnostics.
         generated = benchmark_outputs[-1]
 
-        # Separate generated tokens from the input prompt.
         input_length = encoded["input_ids"].shape[-1]
         new_tokens = generated[0, input_length:]
         generated_token_count = new_tokens.numel()
@@ -253,7 +243,6 @@ def main() -> int:
             else 0.0
         )
 
-        # Diagnostic token inspection.
         LOGGER.info(
             "Generated token count: %d",
             new_tokens.numel(),
@@ -286,7 +275,6 @@ def main() -> int:
             tokenizer.pad_token_id,
         )
 
-        # Decode without skipping special tokens for diagnostics.
         raw_output = tokenizer.decode(
             new_tokens,
             skip_special_tokens=False,
@@ -297,13 +285,11 @@ def main() -> int:
             raw_output,
         )
 
-        # Normal decoded output.
         output = tokenizer.decode(
             new_tokens,
             skip_special_tokens=True,
         )
 
-        # Model statistics.
         parameter_count = sum(
             parameter.numel()
             for parameter in model.parameters()
@@ -330,7 +316,6 @@ def main() -> int:
                 + parameter.numel()
             )
 
-        # Report baseline.
         LOGGER.info("Model: %s", args.model_id)
         LOGGER.info("Revision: %s", args.revision)
         LOGGER.info("Device: %s", device)
@@ -373,7 +358,6 @@ def main() -> int:
             output if output.strip() else "<empty output>",
         )
 
-        # GPU memory statistics.
         gpu_memory = None
         if device.type == "cuda":
             torch.cuda.synchronize(device)

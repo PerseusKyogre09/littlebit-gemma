@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Validate the ROCm PyTorch runtime and core GPU operations."""
-
 from __future__ import annotations
 
 import logging

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Inspect linear-layer parameter coverage in a Gemma 3 model."""
-
 from __future__ import annotations
 
 import argparse
