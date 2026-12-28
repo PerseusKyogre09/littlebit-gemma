@@ -55,6 +55,15 @@ def collect_documents(lines):
     return documents
 
 
+def apply_post_qnorm(prediction, q_norm, num_heads: int, head_dim: int):
+    if prediction.shape[-1] != num_heads * head_dim:
+        raise ValueError(
+            f"prediction last dim {prediction.shape[-1]} != num_heads * head_dim ({num_heads * head_dim})"
+        )
+    reshaped = prediction.reshape(*prediction.shape[:-1], num_heads, head_dim)
+    return q_norm(reshaped)
+
+
 def collect_calibration_data(
     torch,
     tokenizer,
@@ -62,12 +71,17 @@ def collect_calibration_data(
     dataset,
     device,
     seed,
+    capture_qnorm: bool = False,
 ):
-    projection = model.model.layers[0].self_attn.q_proj
+    attn0 = model.model.layers[0].self_attn
+    projection = attn0.q_proj
+    q_norm = attn0.q_norm
     hidden_chunks = []
     target_chunks = []
+    qnorm_target_chunks = []
     captured_hidden = []
     captured_targets = []
+    captured_qnorm_targets = []
 
     def capture_input(_module, inputs):
         captured_hidden.append(
@@ -79,6 +93,15 @@ def collect_calibration_data(
             output.detach().to(device="cpu", dtype=torch.float32).clone()
         )
 
+    def capture_qnorm_output(_module, _inputs, output):
+        # q_norm output in Gemma3Attention has shape (B, num_heads, T, head_dim)
+        # transpose to (B, T, num_heads, head_dim) then flatten batch*T
+        t = output.detach().to(device="cpu", dtype=torch.float32).clone()
+        if t.ndim != 4:
+            raise RuntimeError(f"Expected 4D q_norm output, got shape {tuple(t.shape)}")
+        t = t.transpose(1, 2).contiguous().reshape(-1, t.shape[1], t.shape[3])
+        captured_qnorm_targets.append(t)
+
     documents = collect_documents(dataset["text"])
     document_order = select_document_order(len(documents), seed)
     train_chunks_needed = TRAINING_TOKENS // CHUNK_LENGTH
@@ -88,6 +111,7 @@ def collect_calibration_data(
 
     pre_hook = projection.register_forward_pre_hook(capture_input)
     post_hook = projection.register_forward_hook(capture_output)
+    qnorm_hook = q_norm.register_forward_hook(capture_qnorm_output) if capture_qnorm else None
     try:
         with torch.no_grad():
             for document_index in document_order:
@@ -119,6 +143,7 @@ def collect_calibration_data(
                     ).unsqueeze(0)
                     captured_hidden.clear()
                     captured_targets.clear()
+                    captured_qnorm_targets.clear()
                     model(input_ids=input_ids)
                     if len(captured_hidden) != 1 or len(captured_targets) != 1:
                         raise RuntimeError(
@@ -128,6 +153,10 @@ def collect_calibration_data(
                     target = captured_targets[0].reshape(-1, captured_targets[0].shape[-1])
                     if hidden.shape[0] != CHUNK_LENGTH or target.shape[0] != CHUNK_LENGTH:
                         raise RuntimeError("Captured q_proj chunk has an unexpected length")
+                    if capture_qnorm:
+                        if len(captured_qnorm_targets) != 1 or captured_qnorm_targets[0].shape[0] != CHUNK_LENGTH:
+                            raise RuntimeError("Captured q_norm chunk has an unexpected length")
+                        qnorm_target_chunks.append(captured_qnorm_targets[0])
                     if destination == "train":
                         hidden_chunks.append(hidden)
                         target_chunks.append(target)
@@ -149,6 +178,8 @@ def collect_calibration_data(
     finally:
         pre_hook.remove()
         post_hook.remove()
+        if qnorm_hook is not None:
+            qnorm_hook.remove()
 
     if train_chunks != train_chunks_needed or validation_chunks != validation_chunks_needed:
         raise RuntimeError(
@@ -159,6 +190,16 @@ def collect_calibration_data(
     hidden_data = torch.cat(hidden_chunks, dim=0)
     target_data = torch.cat(target_chunks, dim=0)
     train_end = TRAINING_TOKENS
+    if capture_qnorm:
+        qnorm_data = torch.cat(qnorm_target_chunks, dim=0)
+        return (
+            hidden_data[:train_end],
+            target_data[:train_end],
+            hidden_data[train_end:],
+            target_data[train_end:],
+            qnorm_data[:train_end],
+            qnorm_data[train_end:],
+        )
     return (
         hidden_data[:train_end],
         target_data[:train_end],
@@ -217,6 +258,12 @@ def parse_args(argv=None):
         default=None,
         help="Seed for Joint-ITQ orthogonal initialization (defaults to --seed).",
     )
+    parser.add_argument(
+        "--objective",
+        choices=("q_proj_mse", "q_norm_mse"),
+        default="q_proj_mse",
+        help="Reconstruction objective: raw q_proj MSE (default) or post-q_norm MSE.",
+    )
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
     parser.add_argument("--result-path", type=Path, default=RESULT_PATH)
     args = parser.parse_args(argv)
@@ -234,6 +281,9 @@ def evaluate_output_error(
     parameters,
     device,
     bias=None,
+    q_norm=None,
+    num_heads: int | None = None,
+    head_dim: int | None = None,
 ):
     U, V, u1, u2, v1, v2 = parameters
     from littlebit.forward import littlebit_forward
@@ -241,6 +291,7 @@ def evaluate_output_error(
 
     squared_error_sum = torch.zeros((), dtype=torch.float64, device=device)
     target_squared_sum = torch.zeros((), dtype=torch.float64, device=device)
+    pred_squared_sum = torch.zeros((), dtype=torch.float64, device=device)
     element_count = 0
     with torch.no_grad():
         for start in range(0, hidden_data.shape[0], MINIBATCH_TOKENS):
@@ -258,14 +309,22 @@ def evaluate_output_error(
             )
             if bias is not None:
                 prediction = prediction + bias
+            if q_norm is not None:
+                prediction = apply_post_qnorm(prediction, q_norm, num_heads, head_dim)
             difference = target - prediction
             squared_error_sum += difference.double().square().sum()
             target_squared_sum += target.double().square().sum()
+            pred_squared_sum += prediction.double().square().sum()
             element_count += target.numel()
 
     mse = (squared_error_sum / element_count).item()
     relative_error = torch.sqrt(squared_error_sum / target_squared_sum).item()
-    return {"mse": mse, "relative_frobenius_error": relative_error}
+    norm_ratio = torch.sqrt(pred_squared_sum / target_squared_sum).item()
+    return {
+        "mse": mse,
+        "relative_frobenius_error": relative_error,
+        "norm_ratio": norm_ratio,
+    }
 
 
 def main() -> int:
@@ -346,17 +405,48 @@ def main() -> int:
         )
         LOGGER.info("WikiText train dataset commit: %s", dataset_revision)
 
-        train_hidden, train_targets, validation_hidden, validation_targets = (
-            collect_calibration_data(
+        use_qnorm = args.objective == "q_norm_mse"
+        if use_qnorm:
+            (
+                train_hidden,
+                train_targets,
+                validation_hidden,
+                validation_targets,
+                train_qnorm_targets,
+                validation_qnorm_targets,
+            ) = collect_calibration_data(
                 torch,
                 tokenizer,
                 model,
                 dataset,
                 device,
                 args.calibration_seed,
+                capture_qnorm=True,
             )
-        )
-        projection = model.model.layers[0].self_attn.q_proj
+        else:
+            train_hidden, train_targets, validation_hidden, validation_targets = (
+                collect_calibration_data(
+                    torch,
+                    tokenizer,
+                    model,
+                    dataset,
+                    device,
+                    args.calibration_seed,
+                    capture_qnorm=False,
+                )
+            )
+            train_qnorm_targets = None
+            validation_qnorm_targets = None
+
+        attn0 = model.model.layers[0].self_attn
+        projection = attn0.q_proj
+        num_heads = model.config.num_attention_heads
+        head_dim = model.config.head_dim
+        q_norm_frozen = None
+        if use_qnorm:
+            q_norm_frozen = attn0.q_norm
+            q_norm_frozen.requires_grad_(False)
+            q_norm_frozen.eval()
         weight = projection.weight.detach().to(dtype=torch.float32)
         projection_bias = (
             None
@@ -415,6 +505,32 @@ def main() -> int:
             projection_bias,
         )
 
+        initial_qnorm_train_metrics = None
+        initial_qnorm_validation_metrics = None
+        if use_qnorm:
+            initial_qnorm_train_metrics = evaluate_output_error(
+                torch,
+                train_hidden,
+                train_qnorm_targets,
+                parameters,
+                device,
+                projection_bias,
+                q_norm=q_norm_frozen,
+                num_heads=num_heads,
+                head_dim=head_dim,
+            )
+            initial_qnorm_validation_metrics = evaluate_output_error(
+                torch,
+                validation_hidden,
+                validation_qnorm_targets,
+                parameters,
+                device,
+                projection_bias,
+                q_norm=q_norm_frozen,
+                num_heads=num_heads,
+                head_dim=head_dim,
+            )
+
         optimizer = torch.optim.Adam(
             trainable_parameters,
             lr=LEARNING_RATE,
@@ -438,7 +554,11 @@ def main() -> int:
                 rng,
             )
             hidden = train_hidden[indices].to(device=device)
-            target = train_targets[indices].to(device=device)
+            target = (
+                train_qnorm_targets[indices].to(device=device)
+                if use_qnorm
+                else train_targets[indices].to(device=device)
+            )
             optimizer.zero_grad(set_to_none=True)
             prediction = littlebit_forward(
                 hidden,
@@ -451,6 +571,8 @@ def main() -> int:
             )
             if projection_bias is not None:
                 prediction = prediction + projection_bias
+            if use_qnorm:
+                prediction = apply_post_qnorm(prediction, q_norm_frozen, num_heads, head_dim)
             loss = torch.mean((target - prediction).square())
             if not torch.isfinite(loss).item():
                 raise RuntimeError("Output-reconstruction loss became non-finite")
@@ -498,6 +620,31 @@ def main() -> int:
             device,
             projection_bias,
         )
+        final_qnorm_train_metrics = None
+        final_qnorm_validation_metrics = None
+        if use_qnorm:
+            final_qnorm_train_metrics = evaluate_output_error(
+                torch,
+                train_hidden,
+                train_qnorm_targets,
+                trained_parameters,
+                device,
+                projection_bias,
+                q_norm=q_norm_frozen,
+                num_heads=num_heads,
+                head_dim=head_dim,
+            )
+            final_qnorm_validation_metrics = evaluate_output_error(
+                torch,
+                validation_hidden,
+                validation_qnorm_targets,
+                trained_parameters,
+                device,
+                projection_bias,
+                q_norm=q_norm_frozen,
+                num_heads=num_heads,
+                head_dim=head_dim,
+            )
         torch.cuda.synchronize(device)
 
         gradient_diagnostics = {
@@ -554,7 +701,17 @@ def main() -> int:
                 else None
             ),
             "itq_diagnostics": itq_diagnostics,
-            "objective": "output_reconstruction_mse",
+            "objective": "post_q_norm_mse" if use_qnorm else "output_reconstruction_mse",
+            "q_norm_configuration": (
+                {
+                    "q_norm_eps": float(q_norm_frozen.eps),
+                    "num_attention_heads": num_heads,
+                    "head_dim": head_dim,
+                    "q_norm_trainable": False,
+                }
+                if use_qnorm
+                else None
+            ),
             "sampling_configuration": sampling_configuration,
             "split_sizes_tokens": {
                 "train": train_hidden.shape[0],
@@ -586,6 +743,10 @@ def main() -> int:
             "final_train_output_metrics": train_metrics,
             "initial_validation_output_metrics": initial_validation_metrics,
             "final_validation_output_metrics": validation_metrics,
+            "initial_train_qnorm_metrics": initial_qnorm_train_metrics,
+            "final_train_qnorm_metrics": final_qnorm_train_metrics,
+            "initial_validation_qnorm_metrics": initial_qnorm_validation_metrics,
+            "final_validation_qnorm_metrics": final_qnorm_validation_metrics,
             "gradient_diagnostics": gradient_diagnostics,
             "checkpoint_path": str(args.checkpoint),
         }
