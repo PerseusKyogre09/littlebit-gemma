@@ -22,14 +22,17 @@ class LittleBitForwardTests(unittest.TestCase):
 
         self.assertEqual(result.shape, (2, 4))
 
-    def test_matches_explicit_equation(self):
-        inputs = self.make_inputs()
+    def test_matches_explicit_reconstructed_weight_matmul(self):
+        torch.manual_seed(42)
+        inputs = self.make_inputs(batch_size=3, dtype=torch.float64)
         x, Uq, Vq, u1, u2, v1, v2 = inputs
-        expected = ((((x * v2) @ Vq.T) * (v1.T * u2)) @ Uq.T) * u1
+        W_eff = (u1.T * Uq * (v1.T * u2)) @ (Vq * v2)
+        expected = x @ W_eff.T
 
         result = littlebit_forward(*inputs)
 
-        self.assertTrue(torch.allclose(result, expected))
+        self.assertEqual(result.shape, (3, 4))
+        self.assertTrue(torch.allclose(result, expected, rtol=1e-12, atol=1e-12))
 
     def test_supports_multiple_batch_sizes(self):
         for batch_size in (1, 5):

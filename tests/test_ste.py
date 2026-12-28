@@ -28,6 +28,13 @@ class STEBinaryTests(unittest.TestCase):
 
         self.assertTrue(torch.equal(tensor.grad, torch.zeros_like(tensor)))
 
+    def test_zeroes_gradients_at_boundaries(self):
+        tensor = torch.tensor([-1.0, 1.0], requires_grad=True)
+
+        STEBinary.apply(tensor).sum().backward()
+
+        self.assertTrue(torch.equal(tensor.grad, torch.zeros_like(tensor)))
+
 
 class SmoothSignTests(unittest.TestCase):
     def test_forward_matches_binary_quantize(self):
@@ -65,13 +72,6 @@ class SmoothSignTests(unittest.TestCase):
         SmoothSign.apply(tensor, 2.0).sum().backward()
 
         self.assertIsNotNone(tensor.grad)
-
-    def test_zeroes_gradients_at_boundaries(self):
-        tensor = torch.tensor([-1.0, 1.0], requires_grad=True)
-
-        STEBinary.apply(tensor).sum().backward()
-
-        self.assertTrue(torch.equal(tensor.grad, torch.zeros_like(tensor)))
 
 
 if __name__ == "__main__":

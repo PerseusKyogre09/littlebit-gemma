@@ -47,6 +47,11 @@ class BinaryQuantizeTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             binary_quantize(torch.tensor([1, -1]))
 
+    def test_rejects_nan_and_infinities(self):
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_value=bad_value), self.assertRaises(ValueError):
+                binary_quantize(torch.tensor([-1.0, bad_value, 1.0]))
+
 
 if __name__ == "__main__":
     unittest.main()
