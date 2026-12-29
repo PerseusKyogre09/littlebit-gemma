@@ -61,10 +61,32 @@ The container is built from
 Hugging Face dependencies in `requirements.txt`. Host GPU access requires a
 working AMDGPU/ROCm driver and Docker access to `/dev/kfd` and `/dev/dri`.
 
+### Notes for CUDA and CPU Users
+
+`Dockerfile` and `compose.yaml` are configured specifically for AMD ROCm
+(`/dev/kfd`, `/dev/dri`, and a ROCm PyTorch base image). This repository has
+only been tested on the ROCm setup above; CUDA and CPU environments are not
+officially verified:
+
+- **Unit tests (CPU)**: The `tests/` suite is pure PyTorch and can be run
+  without Docker or a GPU in any Python 3.12 environment with PyTorch
+  installed (`PYTHONPATH=src python -m unittest discover -s tests -v`).
+- **GPU experiments on CUDA**: Requires a local PyTorch/CUDA installation with
+  `pip install -r requirements.txt` and `PYTHONPATH=src` (or modifying
+  `Dockerfile`/`compose.yaml` for a CUDA base image). Exact floating-point
+  parity with ROCm BF16/FP32 reductions is not guaranteed.
+- **CPU-only experiments**: Not recommended for full WikiText-2 evaluation
+  (`292,280` tokens) due to runtime.
+
 ## Setup and Environment Validation
 
 All Python packages are installed inside the Docker image, not in a host
 environment. The Hugging Face cache is mounted from `~/.cache/huggingface`.
+
+> **Gated Model Access**: `google/gemma-3-270m-it` is a gated Hugging Face
+> repository. Before running `hf download`, you must accept the Gemma Terms of
+> Use on the [google/gemma-3-270m-it](https://huggingface.co/google/gemma-3-270m-it)
+> model page with your Hugging Face account and authenticate via `hf auth login`.
 
 ```bash
 # Build the container
@@ -157,6 +179,9 @@ docker compose run --rm dev python scripts/experiment_gemma_qat_perplexity.py \
   --result-path experiments/gemma-270m-littlebit-output-qat-itq-qnorm-seed42-wikitext2-ppl.json
 
 # Run zero-retraining layer/attention diagnostics on existing checkpoints
+# Prerequisite: requires all 10 paired QAT checkpoints (5 Standard q_proj + 5 ITQ q_proj)
+# in experiments/. Run diagnose_reconstruction_gap.py first; diagnose_attention_gap.py
+# reads experiments/phase9_2-reconstruction-gap-diagnostics.json produced by it.
 docker compose run --rm dev python scripts/diagnose_reconstruction_gap.py
 docker compose run --rm dev python scripts/diagnose_attention_gap.py
 ```
@@ -201,7 +226,13 @@ batch size `256`), and evaluated on the full WikiText-2 `test` split
 ## Limitations
 
 - **Single model & single projection**: Only `google/gemma-3-270m-it` and `model.layers.0.self_attn.q_proj` (`655,360` parameters, **~0.244%** of the `268,098,176` total parameters) were tested.
-- **Unpacked FP32 latent storage**: Checkpoints store unpacked FP32 `U` and `V` tensors (~`865 KiB` per layer); actual packed 1-bit storage is **not** implemented.
+- **Unpacked FP32 latent storage vs theoretical packed storage**: For a
+  `1024 × 640` projection at rank `128`, a packed 1-bit representation of
+  `U_q` and `V_q` plus scaling vectors would theoretically require `~0.372`
+  bits/param (`30,464 B`, FP16/BF16 scales) or `~0.419` bits/param
+  (`34,304 B`, FP32 scales). In this repository, checkpoints store unpacked
+  FP32 `U` and `V` tensors (`859,648 B` tensor payload, `~10.49` bits/param,
+  `~865 KiB` `.pt` file); actual packed 1-bit storage is **not** implemented.
 - **No custom inference kernels**: Forward passes execute via standard PyTorch floating-point matrix multiplications on dequantized $\pm 1$ tensors.
 - **No whole-model compression or speedup**: Neither whole-model memory reduction nor inference speedup has been demonstrated.
 - **Descriptive sample size**: Five paired seeds provide descriptive evidence, not formal statistical significance, and results should not be generalised to other models or projections without further experiments.
@@ -210,10 +241,26 @@ batch size `256`), and evaluated on the full WikiText-2 `test` split
 
 ```text
 configs/          Experiment configuration files
-docs/             Reproducibility notes
+docs/             Reproducibility notes and consolidated technical findings
 experiments/      Local experiment outputs and checkpoints (Git-ignored)
 locks/            Container environment lock artifacts
 scripts/          Baseline, evaluation, and QAT experiment scripts
 src/littlebit/    Core LittleBit / Joint-ITQ research package
 tests/            Unit test suite
 ```
+
+See [docs/phase10-technical-findings.md](docs/phase10-technical-findings.md)
+for the full consolidated technical report of Phases 8–9.
+
+## License and Third-Party Terms
+
+- **Original code in this repository**: Licensed under the [MIT License](LICENSE).
+- **Gemma 3 270M (`google/gemma-3-270m-it`)**: Governed by the
+  [Gemma Terms of Use](https://ai.google.dev/gemma/terms) (not redistributed here).
+- **WikiText-2 (`Salesforce/wikitext`)**: Distributed under
+  [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
+- **LittleBit / LittleBit-2**: Independent educational implementation; all
+  credit for the original algorithms belongs to the Samsung Research authors
+  ([LittleBit](https://arxiv.org/abs/2506.13771),
+  [LittleBit-2](https://arxiv.org/abs/2603.00042),
+  [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)).

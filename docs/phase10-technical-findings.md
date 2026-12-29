@@ -18,16 +18,16 @@
 ## 2. Implementation Architecture
 
 ### Core Package (`src/littlebit/`)
-- [decomposition.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/decomposition.py):
+- [decomposition.py](../src/littlebit/decomposition.py):
   - `low_rank_svd(weight, rank)`: Promotes `bf16`/`fp16` to `fp32`, computes exact thin SVD $W = \bar{U}\Sigma\bar{V}^\top$, and returns balanced factors $U = \bar{U}_{:,:r}\Sigma_{:r}^{1/2} \in \mathbb{R}^{m \times r}$ and $V = \Sigma_{:r}^{1/2}\bar{V}_{:r,:}^\top \in \mathbb{R}^{r \times n}$ ($m = 1024, n = 640, r = 128$).
   - `rank_one_magnitude_decomposition(matrix)`: Rank-1 SVD of non-negative magnitude matrices $|U|, |V|$.
-- [rotation.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/rotation.py):
+- [rotation.py](../src/littlebit/rotation.py):
   - `compute_joint_itq_rotation(U, V, n_iter=20, seed=None, return_diagnostics=False)`: Forms $X = \begin{bmatrix} U \\ V^\top \end{bmatrix} \in \mathbb{R}^{(m+n)\times r}$, initializes $R \in O(r)$ via QR decomposition with sign-normalized diagonal on an isolated CPU `torch.Generator`, and alternates $B = q(XR)$ and Orthogonal Procrustes SVD ($X^\top B = \tilde{U}\Sigma\tilde{V}^\top \Rightarrow R = \tilde{U}\tilde{V}^\top$) under `torch.no_grad()`.
   - `apply_latent_rotation(U, V, R)`: Returns $U_{\text{rot}} = U R$ and $V_{\text{rot}} = R^\top V$, preserving $U_{\text{rot}} V_{\text{rot}} = U V$ with zero inference-time overhead (folded before scaling and QAT).
-- [scaling.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/scaling.py): `initialize_scaling_vectors(U, V)` computes $u_1 \in \mathbb{R}^{m\times 1}$, $u_2 \in \mathbb{R}^{1\times r}$, $v_1 \in \mathbb{R}^{r\times 1}$, $v_2 \in \mathbb{R}^{1\times n}$ from $|U|$ and $|V|$.
-- [quantization.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/quantization.py): `binary_quantize(tensor)` validates finite floating-point inputs (hardened in Phase 9.1.1) and maps `< 0 → -1.0`, `>= 0 → +1.0`.
-- [ste.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/ste.py): `STEBinary` (identity gradient in `(-1, 1)`, zero outside; used in all experiments) and `SmoothSign` (unused in experiments).
-- [forward.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/forward.py) & [layer.py](file:///home/perseuskyogre/Projects/littlebit-gemma/src/littlebit/layer.py): `littlebit_forward` computes:
+- [scaling.py](../src/littlebit/scaling.py): `initialize_scaling_vectors(U, V)` computes $u_1 \in \mathbb{R}^{m\times 1}$, $u_2 \in \mathbb{R}^{1\times r}$, $v_1 \in \mathbb{R}^{r\times 1}$, $v_2 \in \mathbb{R}^{1\times n}$ from $|U|$ and $|V|$.
+- [quantization.py](../src/littlebit/quantization.py): `binary_quantize(tensor)` validates finite floating-point inputs (hardened in Phase 9.1.1) and maps `< 0 → -1.0`, `>= 0 → +1.0`.
+- [ste.py](../src/littlebit/ste.py): `STEBinary` (identity gradient in `(-1, 1)`, zero outside; used in all experiments) and `SmoothSign` (unused in experiments).
+- [forward.py](../src/littlebit/forward.py) & [layer.py](../src/littlebit/layer.py): `littlebit_forward` computes:
   $$Y = \Big(\Big(\big((X \odot v_2)\, V_q^\top\big) \odot (v_1^\top \odot u_2)\Big)\, U_q^\top\Big) \odot u_1 = X \widehat{W}^\top$$
   where $\widehat{W} = \operatorname{diag}(u_1) U_q \operatorname{diag}(u_2 \odot v_1^\top) V_q \operatorname{diag}(v_2) \in \mathbb{R}^{m \times n}$.
 
